@@ -1,0 +1,26 @@
+services:
+  rehearsal:
+    build: .
+    image: artifact-ipv6-rehearsal:local
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      REHEARSAL_HOST: "0.0.0.0"
+      REHEARSAL_IPV6_HOST: "::"
+      REHEARSAL_IPV4_HOST: "0.0.0.0"
+      REHEARSAL_IPV6_PORT: "8443"
+      REHEARSAL_IPV4_PORT: "8444"
+      REHEARSAL_BACKUP_DELAY: "0.30"
+      REHEARSAL_TOTAL_DEADLINE: "3.0"
+    networks:
+      - rehearsal
+    restart: unless-stopped
+
+networks:
+  rehearsal:
+    driver: bridge
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.30.77.0/24
+        - subnet: fd00:77::/64

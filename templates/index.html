@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>制品站 IPv6 开通演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>制品站 IPv6 开通演练</h1>
+  <p class="subtitle">
+    两路本地 TLS 端点，实际走双栈拨号：先 IPv6，握手失败立即改拨 IPv4，候补时间到仍无握手则并行拨 IPv4，
+    每轮最多拨一次 IPv4。首个完成 TLS 握手并通过证书校验的连接发出唯一的下载请求。
+  </p>
+</header>
+
+<main>
+  <section class="panel" id="certificate">
+    <h2>本地证书</h2>
+    <dl class="facts">
+      <dt>主题</dt><dd>{{ cert.subject }}</dd>
+      <dt>签发者</dt><dd>{{ cert.issuer }}</dd>
+      <dt>SAN</dt><dd>{{ cert.san|join(', ') }}</dd>
+      <dt>有效期至</dt><dd>{{ cert.not_after }}</dd>
+    </dl>
+    <p class="hint">客户端使用本地 CA 校验证书与主机名；勾选“坏证书”端点会改用不受信任的自签名证书。</p>
+  </section>
+
+  <section class="panel">
+    <h2>本轮参数</h2>
+    <form id="round-form">
+      <div class="grid">
+        <label>候补等待（秒）
+          <input type="number" name="backup_delay" min="0" max="30" step="0.05"
+                 value="{{ settings.backup_delay }}" required>
+        </label>
+        <label>总连接时限（秒）
+          <input type="number" name="total_deadline" min="0.05" max="60" step="0.05"
+                 value="{{ settings.total_deadline }}" required>
+        </label>
+      </div>
+
+      <table class="endpoints">
+        <thead>
+          <tr>
+            <th>端点</th><th>监听</th><th>连接成功数</th><th>握手成功</th><th>握手失败</th><th>收到的下载请求</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for ep in [ipv6, ipv4] %}
+          <tr data-endpoint="{{ ep.name }}">
+            <td><strong>{{ ep.family }}</strong></td>
+            <td class="mono" title="绑定 [{{ ep.bind_host }}]:{{ ep.port }}，拨号 [{{ ep.host }}]:{{ ep.port }}">
+              [{{ ep.host }}]:{{ ep.port }}
+              {% if not ep.listening %}<span class="bad">未监听</span>{% endif %}
+              {% if ep.bind_error %}<span class="bad">（{{ ep.bind_error }}）</span>{% endif %}
+            </td>
+            <td data-field="connections_accepted">{{ ep.connections_accepted }}</td>
+            <td data-field="handshakes_ok">{{ ep.handshakes_ok }}</td>
+            <td data-field="handshakes_failed">{{ ep.handshakes_failed }}</td>
+            <td data-field="requests" class="requests">{{ ep.requests }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+
+      <div class="grid profiles">
+        {% for ep in [ipv6, ipv4] %}
+        <fieldset data-endpoint="{{ ep.name }}">
+          <legend>{{ ep.family }} 端点行为</legend>
+          <label>握手延迟（秒）
+            <input type="number" name="{{ ep.name }}_handshake_delay" min="0" max="30" step="0.05"
+                   value="{{ ep.profile.handshake_delay }}">
+          </label>
+          <label class="check">
+            <input type="checkbox" name="{{ ep.name }}_fail_handshake"
+                   {% if ep.profile.fail_handshake %}checked{% endif %}>
+            握手失败
+          </label>
+          <label class="check">
+            <input type="checkbox" name="{{ ep.name }}_bad_certificate"
+                   {% if ep.profile.bad_certificate %}checked{% endif %}>
+            使用不受信任证书
+          </label>
+          <label class="check">
+            <input type="checkbox" name="{{ ep.name }}_refuse_connections"
+                   {% if ep.profile.refuse_connections %}checked{% endif %}>
+            拒绝连接（停止监听）
+          </label>
+        </fieldset>
+        {% endfor %}
+      </div>
+    </form>
+
+    <div class="actions">
+      <button type="button" id="run" class="primary">开始本轮</button>
+      <button type="button" id="reset">清零计数</button>
+      <span id="status" class="status" role="status"></span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>拨号与握手结果</h2>
+    <div id="verdict" class="verdict hidden"></div>
+    <div class="grid two">
+      <div class="dial-card" id="dial-ipv6">
+        <h3>IPv6 拨号</h3>
+        <dl class="facts"></dl>
+        <ol class="events"></ol>
+      </div>
+      <div class="dial-card" id="dial-ipv4">
+        <h3>IPv4 拨号</h3>
+        <dl class="facts"></dl>
+        <ol class="events"></ol>
+      </div>
+    </div>
+    <h3>时间线</h3>
+    <ol id="timeline" class="timeline"></ol>
+  </section>
+
+  <section class="panel">
+    <h2>端点实际收到的下载请求</h2>
+    <p class="hint">每轮只有获胜连接发出一次下载请求；落选连接不会到达应用层。</p>
+    <table class="requests-table">
+      <thead><tr><th>端点</th><th>实际收到</th><th>连接明细</th></tr></thead>
+      <tbody id="request-summary"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+window.REHEARSAL = {
+  initialState: {{ {'ipv6': ipv6, 'ipv4': ipv4} | tojson }},
+  initialResult: {{ result | tojson }}
+};
+</script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
