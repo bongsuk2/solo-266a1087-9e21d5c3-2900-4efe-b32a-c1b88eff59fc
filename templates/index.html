@@ -44,7 +44,7 @@
       <table class="endpoints">
         <thead>
           <tr>
-            <th>端点</th><th>监听</th><th>连接成功数</th><th>握手成功</th><th>握手失败</th><th>收到的下载请求</th>
+            <th>端点</th><th>监听</th><th>连接成功数</th><th>握手成功</th><th>握手失败</th><th>取消</th><th>收到的下载请求</th>
           </tr>
         </thead>
         <tbody>
@@ -59,6 +59,7 @@
             <td data-field="connections_accepted">{{ ep.connections_accepted }}</td>
             <td data-field="handshakes_ok">{{ ep.handshakes_ok }}</td>
             <td data-field="handshakes_failed">{{ ep.handshakes_failed }}</td>
+            <td data-field="handshakes_cancelled">{{ ep.handshakes_cancelled }}</td>
             <td data-field="requests" class="requests">{{ ep.requests }}</td>
           </tr>
         {% endfor %}
@@ -121,9 +122,10 @@
 
   <section class="panel">
     <h2>端点实际收到的下载请求</h2>
-    <p class="hint">每轮只有获胜连接发出一次下载请求；落选连接不会到达应用层。</p>
+    <p class="hint">每轮只有获胜连接发出一次下载请求；落选连接不会到达应用层。
+      客户端在握手开始前断开的连接记为“取消”，不启动握手，也不计入握手失败。</p>
     <table class="requests-table">
-      <thead><tr><th>端点</th><th>实际收到</th><th>连接明细</th></tr></thead>
+      <thead><tr><th>端点</th><th>取消（握手前断开）</th><th>实际收到</th><th>连接明细</th></tr></thead>
       <tbody id="request-summary"></tbody>
     </table>
   </section>

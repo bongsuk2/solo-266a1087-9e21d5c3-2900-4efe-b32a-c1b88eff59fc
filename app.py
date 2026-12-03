@@ -189,6 +189,10 @@ def create_app(settings: dict | None = None) -> Flask:
                 on_dial=_dial_recorder(ipv6, ipv4),
             )
             result = round_.run().as_dict()
+            # Let endpoint worker threads record a client close as a
+            # cancellation before the page reads the round's counters.
+            ipv6.wait_quiet(0.5)
+            ipv4.wait_quiet(0.5)
             state.last_result = result
             return jsonify(
                 {

@@ -6,6 +6,10 @@ untrusted certificate, or refuse connections altogether.  The endpoint counts
 the events it was asked to exercise and, most importantly, the download
 requests it actually received.  Endpoints have no Flask request context and
 run entirely in their own threads.
+
+A client that disconnects during the pre-handshake delay is recorded as
+*cancelled*: the wait ends as soon as the close is seen, the TLS handshake is
+not started, and the connection is not counted as a handshake failure.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import select
 import socket
 import ssl
 import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -22,6 +27,41 @@ from dataclasses import dataclass, field
 STAGE_ACCEPTED = "accepted"
 STAGE_HANDSHAKE = "handshake"
 STAGE_READY = "ready"
+STAGE_CANCELLED = "cancelled"
+
+# Linux ``tcpi_state`` for TCP_ESTABLISHED (socket.TCP_INFO byte 0).
+_TCP_ESTABLISHED = 1
+
+
+def _tcp_info_available() -> bool:
+    tcp_info = getattr(socket, "TCP_INFO", None)
+    if tcp_info is None:
+        return False
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", 0))
+        probe.getsockopt(socket.IPPROTO_TCP, tcp_info, 1)
+        return True
+    except (OSError, TypeError):
+        return False
+    finally:
+        probe.close()
+
+
+_TCP_INFO_SUPPORTED = sys.platform.startswith("linux") and _tcp_info_available()
+
+# Portable close signal: select.poll (POSIX only).  POLLRDHUP marks a FIN that
+# has not been consumed yet; POLLHUP/POLLERR mark a fully closed or reset
+# socket.  All are independent of whether bytes are still buffered, which
+# select() and MSG_PEEK cannot see through.
+_POLL_AVAILABLE = hasattr(select, "poll")
+_POLL_CLOSE_FLAGS = (
+    select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)
+)
+_POLL_CLOSE_MASK = select.POLLIN | _POLL_CLOSE_FLAGS
+
+# Quiet window used by TLSEndpoint.wait_quiet() before reporting round counts.
+_SETTLE_QUIET = 0.06
 
 
 @dataclass
@@ -88,6 +128,7 @@ class EndpointState:
     handshakes_started: int = 0
     handshakes_ok: int = 0
     handshakes_failed: int = 0
+    handshakes_cancelled: int = 0
     requests: int = 0
     last_error: str = ""
 
@@ -98,6 +139,7 @@ class EndpointState:
             "handshakes_started": self.handshakes_started,
             "handshakes_ok": self.handshakes_ok,
             "handshakes_failed": self.handshakes_failed,
+            "handshakes_cancelled": self.handshakes_cancelled,
             "requests": self.requests,
             "last_error": self.last_error,
         }
@@ -133,6 +175,8 @@ class TLSEndpoint:
         self._connect_error = ""
         self._connections: list[ConnectionRecord] = []
         self._next_seq = 0
+        self._active_handlers = 0
+        self._last_accept_at = 0.0
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
@@ -183,6 +227,45 @@ class TLSEndpoint:
             self.state = EndpointState()
             self._connections.clear()
             self._next_seq = 0
+
+    def wait_settled(self, timeout: float = 0.5) -> bool:
+        """Wait until every accepted connection has finished its handler.
+
+        A client close is noticed by the connection's own thread, so the
+        cancellation counter can trail the dialer's round result by up to one
+        poll interval.  The page calls this before showing the round's endpoint
+        counters so "取消" and handshake records are complete.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                if self._active_handlers == 0 or self._stop.is_set():
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(remaining, 0.02))
+
+    def wait_quiet(self, timeout: float = 0.5) -> bool:
+        """Wait until no new connection has been accepted for a short window.
+
+        A TCP connect can still be in the listener's or the kernel's backlog
+        when a round ends; waiting for the handler count alone would miss it.
+        The accept loop stamps :attr:`_last_accept_at` before it records a
+        connection, so requiring a quiet window catches that straggler.
+        """
+        deadline = time.monotonic() + timeout
+        quiet_since = time.monotonic()
+        while True:
+            now = time.monotonic()
+            with self._lock:
+                if self._last_accept_at > quiet_since:
+                    quiet_since = self._last_accept_at
+            if now - quiet_since >= _SETTLE_QUIET:
+                return self.wait_settled(min(0.2, max(deadline - now, 0.05)))
+            if now >= deadline:
+                return self.wait_settled(0.0)
+            time.sleep(min(0.02, max(deadline - now, 0.01)))
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -259,6 +342,7 @@ class TLSEndpoint:
                 # Listener was closed while blocked in accept().
                 continue
             with self._lock:
+                self._last_accept_at = time.monotonic()
                 record = ConnectionRecord(
                     seq=self._next_seq, peer=_format_peer(peer), accepted_at=time.monotonic()
                 )
@@ -267,6 +351,7 @@ class TLSEndpoint:
                 self.state.connections_accepted += 1
                 self._connections.append(record)
                 del self._connections[:-50]
+                self._active_handlers += 1
                 profile = self.profile
             thread = threading.Thread(
                 target=self._handle_connection,
@@ -285,6 +370,10 @@ class TLSEndpoint:
             if profile.handshake_delay > 0:
                 if not self._wait_handshake_delay(client, record, profile.handshake_delay):
                     return  # client gave up while we were delaying
+            elif _peer_closed(client):
+                # Accepted late or closed right away: no TLS was attempted.
+                self._record_cancelled(record, "client closed before the TLS handshake started")
+                return
             if profile.fail_handshake:
                 record.note = "TLS handshake failure injected"
                 with self._lock:
@@ -301,36 +390,68 @@ class TLSEndpoint:
         finally:
             record.sock = None
             _close_quietly(client)
+            with self._lock:
+                self._active_handlers -= 1
 
     def _wait_handshake_delay(
         self, client: socket.socket, record: ConnectionRecord, delay: float
     ) -> bool:
-        """Wait before starting TLS; give up early if the peer disconnects."""
+        """Wait before starting TLS; give up early if the peer disconnects.
+
+        A dialer that loses the race (or hits its own timeout) closes the
+        connection while the ClientHello is already sitting in our receive
+        buffer.  ``select``/``MSG_PEEK`` only report the buffered ClientHello,
+        so this also polls ``TCP_INFO``; Linux exposes the connection state
+        even when unread data remains, which turns a late "handshake failure"
+        into a prompt cancellation.  No TLS handshake is started and no
+        handshake counters are touched for a cancelled connection.
+        """
         deadline = time.monotonic() + delay
         while not self._stop.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                # Check once more before starting TLS: the client may have
+                # given up during the last poll interval.
+                if _peer_closed(client):
+                    self._record_cancelled(record, "client closed during handshake delay")
+                    return False
                 return True
+            if _peer_closed(client):
+                self._record_cancelled(record, "client closed during handshake delay")
+                return False
             try:
                 readable, _, _ = select.select([client], [], [], min(remaining, 0.05))
             except (OSError, ValueError):
-                record.note = "socket closed during handshake delay"
+                self._record_cancelled(record, "socket closed during handshake delay")
                 return False
-            if readable:
+            if readable and not _peer_closed(client):
                 try:
                     if client.recv(1, socket.MSG_PEEK) == b"":
-                        record.stage = STAGE_ACCEPTED
-                        record.note = "client closed during handshake delay"
+                        self._record_cancelled(record, "client closed during handshake delay")
                         return False
                 except (BlockingIOError, InterruptedError):
                     continue
                 except OSError:
-                    record.note = "client reset during handshake delay"
+                    self._record_cancelled(record, "client reset during handshake delay")
                     return False
         return False
 
+    def _record_cancelled(self, record: ConnectionRecord, note: str) -> None:
+        """Count a pre-handshake disconnect as cancelled, not failed."""
+        with self._lock:
+            self._record_cancelled_locked(record, note)
+
+    def _record_cancelled_locked(self, record: ConnectionRecord, note: str = "") -> None:
+        record.stage = STAGE_CANCELLED
+        if note:
+            record.note = note
+        self.state.handshakes_cancelled += 1
+
     def _handshake(
-        self, client: socket.socket, record: ConnectionRecord, context: ssl.SSLContext
+        self,
+        client: socket.socket,
+        record: ConnectionRecord,
+        context: ssl.SSLContext,
     ) -> None:
         record.stage = STAGE_HANDSHAKE
         started = time.monotonic()
@@ -343,10 +464,28 @@ class TLSEndpoint:
                 tls = context.wrap_socket(
                     client, server_side=True, do_handshake_on_connect=False
                 )
-            except (ssl.SSLError, OSError) as exc:
-                self._record_tls_failure(record, started, exc)
+            except (ssl.SSLError, OSError):
+                # wrap_socket() does not read or write TLS yet, so this only
+                # fails on a socket-level problem (usually the peer is gone).
+                self.state.handshakes_started -= 1
+                self._record_cancelled_locked(
+                    record, "client closed before the TLS handshake started"
+                )
                 return
             with self._lock:
+                # A client that sent only its ClientHello and never read the
+                # server's answer can already be in CLOSE_WAIT here.  ssl would
+                # call that an EOF failure; for this endpoint it is a
+                # pre-handshake cancellation: no TLS bytes were written, so the
+                # handshake never really started.  A client that did receive
+                # handshake output and closed anyway is handled by do_handshake
+                # below and reported as a normal TLS failure.
+                if _peer_closed_socket(tls):
+                    self.state.handshakes_started -= 1
+                    self._record_cancelled_locked(
+                        record, "client closed before the TLS handshake started"
+                    )
+                    return
                 record.sock = tls
             while not self._stop.is_set():
                 try:
@@ -431,6 +570,78 @@ def _format_peer(peer) -> str:
     if isinstance(peer, tuple) and peer:
         return str(peer[0])
     return str(peer)
+
+
+def _peer_closed(sock: socket.socket) -> bool:
+    """True once the peer sent FIN or RST, even if unread data is buffered.
+
+    ``MSG_PEEK`` cannot see a half-close behind buffered data, so this checks
+    faster, non-destructive close signals first:
+
+    * Linux ``TCP_INFO.tcpi_state``: CLOSE_WAIT/CLOSED or a reset socket.
+    * poll's ``POLLRDHUP`` (a FIN in the receive queue) and ``POLLERR``.
+
+    Only then falls back to ``select`` + ``MSG_PEEK``.  ``POLLRDHUP`` needs
+    ``select.poll``, which is unavailable on Windows, hence the guarded setup.
+    """
+    state = _tcp_state(sock)
+    if state is not None:
+        return state != _TCP_ESTABLISHED
+    if _polled_close_hint(sock):
+        return True
+    try:
+        readable, _, _ = select.select([sock], [], [], 0)
+    except (OSError, ValueError):
+        return True
+    if not readable:
+        return False
+    try:
+        return sock.recv(1, socket.MSG_PEEK) == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError:
+        return True
+
+
+def _peer_closed_socket(sock: socket.socket) -> bool:
+    """Same as :func:`_peer_closed`, for a socket that is already wrapped.
+
+    ``SSLSocket.recv`` does not accept ``MSG_PEEK``, so this uses only the
+    state/close-signal checks and lets TLS error handling cover the rest.
+    """
+    state = _tcp_state(sock)
+    if state is not None:
+        return state != _TCP_ESTABLISHED
+    return bool(_polled_close_hint(sock))
+
+
+def _polled_close_hint(sock: socket.socket) -> bool | None:
+    """``True`` if poll reports an unresumed FIN or a socket error.
+
+    ``None`` means the platform has no ``select.poll``; ``False`` means no
+    close signal was visible this way.
+    """
+    if not _POLL_AVAILABLE:
+        return None
+    poller = select.poll()
+    try:
+        poller.register(sock, _POLL_CLOSE_MASK)
+        events = poller.poll(0)
+    except (OSError, ValueError, TypeError):
+        return True
+    for _, mask in events:
+        if mask & _POLL_CLOSE_FLAGS:
+            return True
+    return False
+
+
+def _tcp_state(sock: socket.socket) -> int | None:
+    if not _TCP_INFO_SUPPORTED:
+        return None
+    try:
+        return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0]
+    except (OSError, IndexError):
+        return None
 
 
 def _close_quietly(sock: socket.socket) -> None:

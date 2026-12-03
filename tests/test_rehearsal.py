@@ -56,8 +56,10 @@ def run_round(ipv6, ipv4, certs, *, backup=0.2, deadline=1.5, profiles=None):
         on_dial=lambda family: (ipv6 if family == "ipv6" else ipv4).note_dial(),
     )
     result = round_.run()
-    # Let endpoint worker threads settle before reading counters.
-    time.sleep(0.05)
+    # Endpoint threads record a client close on their own poll interval; wait
+    # for them so the snapshots below are complete.
+    ipv6.wait_quiet(0.4)
+    ipv4.wait_quiet(0.4)
     return result, ipv6.snapshot(), ipv4.snapshot()
 
 
@@ -113,6 +115,98 @@ def test_backup_dial_runs_in_parallel_and_loser_is_closed(endpoints, certs):
     # The losing IPv6 connection reached the endpoint but never the app layer.
     assert v6["connections_accepted"] == 1
     assert v6["connections"][0]["requests"] == 0
+
+
+def test_loser_aborts_delayed_handshake_without_counting_failure(endpoints, certs):
+    """The delayed handshake must not run to completion after the loser closes.
+
+    IPv6 waits 0.8s before starting TLS and is configured to fail; the IPv4
+    backup wins well before that.  The closed IPv6 connection must be parked as
+    cancelled immediately: no handshake is started, no failure is counted, and
+    the configured delay is not waited out.
+    """
+    ipv6, ipv4 = endpoints
+    delay = 0.8
+    result, v6, v4 = run_round(
+        ipv6, ipv4, certs, backup=0.15, deadline=2.0,
+        profiles={"ipv6": {"handshake_delay": delay, "fail_handshake": True}},
+    )
+
+    assert result.verdict == WINNER_IPV4
+    assert result.attempts[0]["verdict"] == "abandoned"
+    assert v6["handshakes_cancelled"] == 1
+    assert v6["handshakes_started"] == 0
+    assert v6["handshakes_failed"] == 0
+    assert v6["requests"] == 0 and v4["requests"] == 1
+    connection = v6["connections"][0]
+    assert connection["stage"] == "cancelled"
+    assert connection["requests"] == 0
+    assert "closed during handshake delay" in connection["note"]
+
+
+def test_deadline_can_cancel_delayed_handshakes_before_they_start(endpoints, certs):
+    """Total-deadline closes both: still-early delayed connections are not failures."""
+    ipv6, ipv4 = endpoints
+    result, v6, v4 = run_round(
+        ipv6, ipv4, certs, backup=0.1, deadline=0.4,
+        profiles={"ipv6": {"handshake_delay": 5, "fail_handshake": True},
+                  "ipv4": {"handshake_delay": 5, "fail_handshake": True}},
+    )
+    assert result.verdict == NO_CONNECTION
+    assert result.request_sent is False
+    for endpoint in (v6, v4):
+        assert endpoint["handshakes_started"] == 0
+        assert endpoint["handshakes_failed"] == 0
+        assert endpoint["handshakes_cancelled"] == 1
+        assert endpoint["requests"] == 0
+
+
+def test_delayed_endpoint_still_handshakes_when_client_stays(endpoints, certs):
+    """A still-connected dial keeps its configured delay and then handshakes."""
+    ipv6, ipv4 = endpoints
+    delay = 0.3
+    result, v6, v4 = run_round(
+        ipv6, ipv4, certs, backup=10.0, deadline=2.0,
+        profiles={"ipv6": {"handshake_delay": delay}},
+    )
+    assert result.verdict == WINNER_IPV6
+    # The dial (and the round) genuinely waited for the endpoint's delay.
+    assert result.duration_ms >= delay * 1000
+    details = v6["connections"][0]
+    assert details["stage"] == "ready"
+    assert details["handshake_ok"] is True
+    assert v6["handshakes_started"] == 1 and v6["handshakes_failed"] == 0
+    assert v6["handshakes_cancelled"] == 0
+    assert v6["requests"] == 1 and v4["requests"] == 0
+
+
+def test_endpoint_does_not_handshake_after_pre_handshake_disconnect(endpoints, certs):
+    """A raw client that closes right after its ClientHello is a cancellation.
+
+    This bypasses the dialer: it reproduces "ClientHello received, handshake
+    not started, client gone" directly and checks the endpoint reacts without
+    waiting out the delay or starting TLS.
+    """
+    ipv6, _ = endpoints
+    ipv6.apply_profile(EndpointProfile(handshake_delay=0.5, fail_handshake=True))
+    ipv6.reset_counters()
+    raw = socket.create_connection(ipv6.address)
+    raw.sendall(b"\x16\x03\x01\x00\x00")  # look like the start of a ClientHello
+    time.sleep(0.03)
+    raw.shutdown(socket.SHUT_RDWR)
+    raw.close()
+
+    started_at = time.monotonic()
+    while time.monotonic() - started_at < 0.5 and not ipv6.snapshot()["handshakes_cancelled"]:
+        time.sleep(0.02)
+    snapshot = ipv6.snapshot()
+    assert snapshot["handshakes_cancelled"] == 1
+    assert snapshot["handshakes_started"] == 0
+    assert snapshot["handshakes_failed"] == 0
+    assert snapshot["requests"] == 0
+    assert snapshot["connections"][0]["stage"] == "cancelled"
+    # Cancellation was noticed promptly, not after the 0.5s delay.
+    assert time.monotonic() - started_at < 0.4
 
 
 def test_ipv6_can_win_after_backup_dial_started(endpoints, certs):
@@ -213,6 +307,40 @@ def test_run_endpoint_returns_attempts_and_counts(client):
     assert data["result"]["verdict"] == "ipv6"
     assert {a["family"] for a in data["result"]["attempts"]} == {"ipv6", "ipv4"}
     assert data["ipv6"]["requests"] + data["ipv4"]["requests"] == 1
+    assert "handshakes_cancelled" in data["ipv6"] and "handshakes_cancelled" in data["ipv4"]
+
+
+def test_page_shows_cancellation_and_handshake_counts(client):
+    """The page must show both endpoints' cancellation/handshake records."""
+    test_client, _ = client
+    body = test_client.get("/").get_data(as_text=True)
+    assert "取消" in body
+    assert "握手失败" in body
+    assert "收到的下载请求" in body
+
+
+def test_run_with_losing_delayed_handshake_reports_cancellation(client):
+    """A losing IPv6 delay is cancelled at the endpoint, not failed."""
+    test_client, _ = client
+    response = test_client.post(
+        "/run",
+        json={
+            "backup_delay": 0.15,
+            "total_deadline": 2.0,
+            "ipv6": {"handshake_delay": 0.8, "fail_handshake": True},
+            "ipv4": {},
+        },
+    )
+    assert response.status_code == 200
+    data = response.get_json()
+    assert data["result"]["verdict"] == "ipv4"
+    assert data["result"]["request_sent"] is True
+    assert data["ipv6"]["handshakes_cancelled"] == 1
+    assert data["ipv6"]["handshakes_started"] == 0
+    assert data["ipv6"]["handshakes_failed"] == 0
+    assert data["ipv6"]["requests"] == 0
+    assert data["ipv4"]["requests"] == 1
+    assert data["ipv4"]["handshakes_ok"] == 1
 
 
 def test_run_endpoint_rejects_bad_timing(client):

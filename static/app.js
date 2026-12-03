@@ -5,6 +5,30 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 const familyLabels = { ipv6: "IPv6", ipv4: "IPv4" };
 
+const verdictLabels = {
+  won: "won（获胜，已发出请求）",
+  handshake_failed: "handshake_failed（握手失败）",
+  cert_failed: "cert_failed（证书校验失败）",
+  dial_failed: "dial_failed（TCP 连接失败）",
+  abandoned: "abandoned（落选/取消）",
+  timeout: "timeout（总时限到达）",
+  not_dialed: "not_dialed（未拨号）",
+};
+
+const triggerLabels = {
+  initial: "initial（先拨 IPv6）",
+  backup_delay: "backup_delay（候补等待到）",
+  ipv6_handshake_failed: "ipv6_handshake_failed（IPv6 握手失败）",
+  ipv6_cert_failed: "ipv6_cert_failed（IPv6 证书校验失败）",
+  ipv6_dial_failed: "ipv6_dial_failed（IPv6 连接失败）",
+  ipv6_abandoned: "ipv6_abandoned（IPv6 已取消）",
+  ipv6_timeout: "ipv6_timeout（IPv6 超时）",
+};
+
+function labelOrRaw(value, labels) {
+  return labels[value] || value;
+}
+
 function verdictText(verdict) {
   switch (verdict) {
     case "ipv6": return "IPv6 连接获胜，已发出唯一下载请求";
@@ -65,6 +89,7 @@ function renderEndpoints(state) {
       set("connections_accepted", endpoint.connections_accepted);
       set("handshakes_ok", endpoint.handshakes_ok);
       set("handshakes_failed", endpoint.handshakes_failed);
+      set("handshakes_cancelled", endpoint.handshakes_cancelled);
       set("requests", endpoint.requests);
       const addr = $(".mono", row);
       if (addr) {
@@ -107,10 +132,10 @@ function renderAttempts(result) {
       if (attempt.detail) rows.push(["说明", attempt.detail]);
     } else {
       rows.push(["开始于", attempt.started_after_ms === null ? "—" : `本轮 ${attempt.started_after_ms} ms`]);
-      rows.push(["触发", attempt.trigger || "—"]);
+      rows.push(["触发", labelOrRaw(attempt.trigger, triggerLabels)]);
       rows.push(["TCP 连接", fmtMs(attempt.connect_ms)]);
       rows.push(["TLS 握手", fmtMs(attempt.handshake_ms)]);
-      rows.push(["结果", attempt.verdict]);
+      rows.push(["结果", labelOrRaw(attempt.verdict, verdictLabels)]);
       if (attempt.detail) rows.push(["说明", attempt.detail]);
     }
     for (const [term, value] of rows) {
@@ -153,6 +178,8 @@ function renderRequests(state) {
 
     const nameCell = document.createElement("td");
     nameCell.textContent = familyLabels[name];
+    const cancelCell = document.createElement("td");
+    cancelCell.textContent = String(endpoint.handshakes_cancelled);
     const countCell = document.createElement("td");
     countCell.className = "requests";
     countCell.textContent = String(endpoint.requests);
@@ -161,13 +188,24 @@ function renderRequests(state) {
     if (endpoint.connections.length === 0) {
       detailCell.textContent = "无连接";
     } else {
-      detailCell.textContent = endpoint.connections.map((c) =>
-        `#${c.seq} ${c.stage}${c.handshake_ok ? " 握手成功" : ""}` +
-        `${c.requests ? ` 请求×${c.requests}` : ""}` +
-        `${c.tls_ms !== null ? ` ${c.tls_ms}ms` : ""}`
-      ).join("；");
+      detailCell.textContent = endpoint.connections.map((c) => {
+        let stage = c.stage;
+        let suffix = "";
+        if (c.stage === "cancelled") {
+          suffix = `（${c.note || "客户端断开"}）`;
+        } else if (c.stage === "accepted") {
+          suffix = `（${c.note || "等待握手延迟，握手未开始"}）`;
+        } else if (c.handshake_ok) {
+          suffix = " 握手成功";
+        } else if (c.stage === "handshake" && c.note) {
+          suffix = `（${c.note}）`;
+        }
+        return `#${c.seq} ${stage}${suffix}` +
+          `${c.requests ? ` 请求×${c.requests}` : ""}` +
+          `${c.tls_ms !== null ? ` ${c.tls_ms}ms` : ""}`;
+      }).join("；");
     }
-    tr.append(nameCell, countCell, detailCell);
+    tr.append(nameCell, cancelCell, countCell, detailCell);
     body.append(tr);
   }
 }

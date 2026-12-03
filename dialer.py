@@ -9,7 +9,9 @@ Rules implemented per round:
 4. At most one IPv4 dial per round.
 5. The first connection whose TLS handshake *and* certificate verification
    succeed sends exactly one download request; every losing connection is
-   closed right away.
+   closed right away.  A dial whose client-side timeout expires while the
+   endpoint is still in its pre-handshake delay is closed and recorded as
+   abandoned, never as a handshake failure.
 6. If no usable connection exists at ``total_deadline``, both connections are
    closed and the round ends without any download request.
 
